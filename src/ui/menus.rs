@@ -81,7 +81,7 @@ pub(super) fn render_copy_mode_overlay(app: &AppState, frame: &mut Frame, area: 
     let line = Line::from(vec![
         Span::styled(" COPY ", mode_style),
         Span::raw(" "),
-        Span::styled("h/j/k/l w/b/e { }", key),
+        Span::styled("h/j/k/l w/b/e z { }", key),
         Span::styled(" move  ", dim),
         Span::styled("v/space", key),
         Span::styled(format!(" {select}  "), dim),

@@ -149,6 +149,7 @@ impl AppState {
             'l' => self.move_copy_cursor(terminal_runtimes, 0, 1),
             'g' => self.copy_mode_history_top(terminal_runtimes),
             'G' => self.copy_mode_history_bottom(terminal_runtimes),
+            'z' => self.copy_mode_scroll_middle(terminal_runtimes),
             '0' => self.copy_mode_line_edge(terminal_runtimes, false),
             '$' => self.copy_mode_line_edge(terminal_runtimes, true),
             '^' => self.copy_mode_first_non_blank(terminal_runtimes),
@@ -357,6 +358,37 @@ impl AppState {
         };
         self.set_pane_scroll_offset(terminal_runtimes, copy_mode.pane_id, 0);
         copy_mode.cursor_row = info.inner_rect.height.saturating_sub(1);
+        self.copy_mode = Some(copy_mode);
+        self.sync_copy_mode_selection(terminal_runtimes);
+    }
+
+    fn copy_mode_scroll_middle(&mut self, terminal_runtimes: &TerminalRuntimeRegistry) {
+        let Some(mut copy_mode) = self.copy_mode else {
+            return;
+        };
+        let Some(info) = self.pane_info_by_id(copy_mode.pane_id).cloned() else {
+            self.exit_copy_mode(terminal_runtimes, false);
+            return;
+        };
+        let Some(metrics) = self.pane_scroll_metrics(terminal_runtimes, copy_mode.pane_id) else {
+            return;
+        };
+        let viewport_top = metrics
+            .max_offset_from_bottom
+            .saturating_sub(metrics.offset_from_bottom);
+        let absolute_row = viewport_top.saturating_add(usize::from(copy_mode.cursor_row));
+        let middle_row = usize::from(info.inner_rect.height / 2);
+        let next_viewport_top = absolute_row
+            .saturating_sub(middle_row)
+            .min(metrics.max_offset_from_bottom);
+        let next_offset = metrics
+            .max_offset_from_bottom
+            .saturating_sub(next_viewport_top);
+        self.set_pane_scroll_offset(terminal_runtimes, copy_mode.pane_id, next_offset);
+        copy_mode.cursor_row = absolute_row
+            .saturating_sub(next_viewport_top)
+            .min(usize::from(info.inner_rect.height.saturating_sub(1)))
+            .min(usize::from(u16::MAX)) as u16;
         self.copy_mode = Some(copy_mode);
         self.sync_copy_mode_selection(terminal_runtimes);
     }
@@ -740,6 +772,11 @@ mod tests {
             .offset_from_bottom
     }
 
+    fn copy_mode_absolute_row(app: &App, pane_id: crate::layout::PaneId) -> usize {
+        let copy_mode = app.state.copy_mode.expect("copy mode");
+        copy_mode_viewport_top_row(app, pane_id) + usize::from(copy_mode.cursor_row)
+    }
+
     fn copy_mode_scroll_metrics(
         app: &App,
         pane_id: crate::layout::PaneId,
@@ -965,6 +1002,118 @@ mod tests {
         let copy_mode = app.state.copy_mode.expect("copy mode");
         assert_eq!(copy_mode_offset_from_bottom(&app, pane_id), 0);
         assert_eq!(copy_mode.cursor_row, 1);
+    }
+
+    #[tokio::test]
+    async fn copy_mode_z_scrolls_current_line_to_middle() {
+        let bytes = numbered_lines_bytes(64);
+        let (mut app, pane_id) = app_with_copy_scrollback(&bytes);
+        app.state.enter_copy_mode(&app.terminal_runtimes);
+        let metrics = copy_mode_scroll_metrics(&app, pane_id);
+        let middle = app
+            .state
+            .pane_info_by_id(pane_id)
+            .expect("pane info")
+            .inner_rect
+            .height
+            / 2;
+        assert!(middle > 0);
+        assert!(metrics.max_offset_from_bottom / 2 >= usize::from(middle));
+        let viewport_top = metrics.max_offset_from_bottom / 2;
+        app.state.set_pane_scroll_offset(
+            &app.terminal_runtimes,
+            pane_id,
+            metrics.max_offset_from_bottom - viewport_top,
+        );
+        if let Some(copy_mode) = app.state.copy_mode.as_mut() {
+            copy_mode.cursor_row = 0;
+        }
+        let before_absolute_row = copy_mode_absolute_row(&app, pane_id);
+
+        app.handle_copy_mode_key(TerminalKey::new(KeyCode::Char('z'), KeyModifiers::empty()));
+
+        let copy_mode = app.state.copy_mode.expect("copy mode");
+        assert_eq!(copy_mode.cursor_row, middle);
+        assert_eq!(copy_mode_absolute_row(&app, pane_id), before_absolute_row);
+        assert_eq!(
+            copy_mode_viewport_top_row(&app, pane_id),
+            before_absolute_row - usize::from(middle)
+        );
+    }
+
+    #[tokio::test]
+    async fn copy_mode_z_clamps_at_history_top() {
+        let bytes = numbered_lines_bytes(64);
+        let (mut app, pane_id) = app_with_copy_scrollback(&bytes);
+        app.state.enter_copy_mode(&app.terminal_runtimes);
+        let metrics = copy_mode_scroll_metrics(&app, pane_id);
+        app.state.set_pane_scroll_offset(
+            &app.terminal_runtimes,
+            pane_id,
+            metrics.max_offset_from_bottom,
+        );
+        if let Some(copy_mode) = app.state.copy_mode.as_mut() {
+            copy_mode.cursor_row = 0;
+        }
+        let before_absolute_row = copy_mode_absolute_row(&app, pane_id);
+
+        app.handle_copy_mode_key(TerminalKey::new(KeyCode::Char('z'), KeyModifiers::empty()));
+
+        let copy_mode = app.state.copy_mode.expect("copy mode");
+        assert_eq!(
+            copy_mode_offset_from_bottom(&app, pane_id),
+            metrics.max_offset_from_bottom
+        );
+        assert_eq!(copy_mode.cursor_row, 0);
+        assert_eq!(copy_mode_absolute_row(&app, pane_id), before_absolute_row);
+    }
+
+    #[tokio::test]
+    async fn copy_mode_z_keeps_visual_selection_synced() {
+        let bytes = numbered_lines_bytes(64);
+        let (mut app, pane_id) = app_with_copy_scrollback(&bytes);
+        app.state.enter_copy_mode(&app.terminal_runtimes);
+        let metrics = copy_mode_scroll_metrics(&app, pane_id);
+        let middle = app
+            .state
+            .pane_info_by_id(pane_id)
+            .expect("pane info")
+            .inner_rect
+            .height
+            / 2;
+        let viewport_top = metrics.max_offset_from_bottom / 2;
+        app.state.set_pane_scroll_offset(
+            &app.terminal_runtimes,
+            pane_id,
+            metrics.max_offset_from_bottom - viewport_top,
+        );
+        if let Some(copy_mode) = app.state.copy_mode.as_mut() {
+            copy_mode.cursor_row = 0;
+            copy_mode.cursor_col = 0;
+        }
+        app.handle_copy_mode_key(TerminalKey::new(KeyCode::Char('v'), KeyModifiers::empty()));
+        app.handle_copy_mode_key(TerminalKey::new(KeyCode::Char('l'), KeyModifiers::empty()));
+        let before_cells = app
+            .state
+            .selection
+            .as_ref()
+            .expect("selection")
+            .ordered_cells();
+        let before_absolute_row = copy_mode_absolute_row(&app, pane_id);
+
+        app.handle_copy_mode_key(TerminalKey::new(KeyCode::Char('z'), KeyModifiers::empty()));
+
+        let copy_mode = app.state.copy_mode.expect("copy mode");
+        assert_eq!(copy_mode.cursor_row, middle);
+        assert_eq!(copy_mode_absolute_row(&app, pane_id), before_absolute_row);
+        assert_eq!(
+            app.state
+                .selection
+                .as_ref()
+                .expect("selection")
+                .ordered_cells(),
+            before_cells
+        );
     }
 
     #[tokio::test]
